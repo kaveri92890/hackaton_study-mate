@@ -1,0 +1,221 @@
+# Single-cell Colab: Multimodel Chatbot (Chat + Translation + Image Analysis)
+# - Chat model: ibm-granite/granite-3.3-2b-instruct (Hugging Face Inference API)
+# - Image captioning: salesforce/blip-image-captioning-large (Hugging Face Inference API)
+# - OCR: pytesseract (tesseract-ocr)
+# - UI: gradio
+# Paste & run in Google Colab. You will be prompted for your Hugging Face token.
+
+# -------------- Imports --------------
+import requests
+from PIL import Image
+import base64
+import gradio as gr
+import pytesseract
+from io import BytesIO
+from getpass import getpass
+from google.colab import userdata
+import textwrap # Import textwrap for better prompt formatting
+
+# -------------- Config: models & token --------------
+HF_CHAT_MODEL = "ibm-granite/granite-3.3-2b-instruct"
+HF_IMAGE_MODEL = "salesforce/blip-image-captioning-large"
+# Retrieve HF token from Colab Secrets
+HF_TOKEN = userdata.get("HF_API_TOKEN")
+
+if not HF_TOKEN:
+    raise ValueError("A Hugging Face token is required. Please add it to Colab Secrets as 'HF_API_TOKEN' (click the 🔑 icon).")
+
+HF_API_BASE = "https://api-inference.huggingface.co/models"
+
+HEADERS = {"Authorization": f"Bearer {HF_TOKEN}"}
+
+# -------------- Helper functions to call Hugging Face Inference API --------------
+def hf_text_generate(model_id: str, prompt: str, max_new_tokens: int = 256, temperature: float = 0.2):
+    """
+    Send a text prompt to HF Inference API and return the text.
+    Uses the simple text-input route (model-specific behavior may vary).
+    """
+    url = f"{HF_API_BASE}/{model_id}"
+    payload = {
+        "inputs": prompt,
+        "parameters": {"max_new_tokens": max_new_tokens, "temperature": temperature}
+    }
+    resp = requests.post(url, headers=HEADERS, json=payload, timeout=60)
+    resp.raise_for_status()
+    result = resp.json()
+    # result might be list of dicts or text depending on model; handle common cases:
+    if isinstance(result, dict) and "error" in result:
+        raise RuntimeError(f"Model error: {result['error']}")
+    # If response is list of generated texts:
+    if isinstance(result, list):
+        # Hugging Face sometimes returns [{"generated_text": "..."}]
+        if result and isinstance(result[0], dict) and "generated_text" in result[0]:
+            return result[0]["generated_text"]
+        # Or returns token-level outputs - fallback to str()
+        return str(result)
+    # If response is dict with 'generated_text'
+    if isinstance(result, dict) and "generated_text" in result:
+        return result["generated_text"]
+    # default fallback
+    return str(result)
+
+def hf_image_caption(model_id: str, image: Image.Image, max_new_tokens: int = 128):
+    """
+    Send image bytes to HF Inference API for captioning. Returns model text output.
+    """
+    url = f"{HF_API_BASE}/{model_id}"
+    # Convert image to bytes
+    buffered = BytesIO()
+    image.save(buffered, format="JPEG")
+    buffered.seek(0)
+    files = {"image": ("image.jpg", buffered, "image/jpeg")}
+    # Some HF image models expect 'inputs' field as text + file; here just sending file works for BLIP
+    resp = requests.post(url, headers=HEADERS, files=files, timeout=60)
+    resp.raise_for_status()
+    result = resp.json()
+    if isinstance(result, dict) and "error" in result:
+        raise RuntimeError(f"Model error: {result['error']}")
+    # Often returns [{"generated_text":"..."}]
+    if isinstance(result, list) and result and isinstance(result[0], dict) and "generated_text" in result[0]:
+        return result[0]["generated_text"]
+    return str(result)
+
+# -------------- Conversation memory (in-process) --------------
+# We'll keep a short running conversation per session. Gradio state will hold it.
+def build_prompt_from_history(history, new_user_message):
+    """
+    Build a single string prompt for the instruction model combining history.
+    We include a short system instruction to guide behavior.
+    """
+    system = (
+        "You are a helpful, concise, and polite multimodal assistant. Respond in clear English unless user requests another language. "
+        "Use brief answers, and when appropriate, provide code snippets or step-by-step instructions."
+    )
+    # Start with system, then alternate user/assistant turns
+    parts = [f"SYSTEM: {system}\n"]
+    for turn in history:
+        user_text = turn.get("user", "").strip()
+        assistant_text = turn.get("assistant", "").strip()
+        if user_text:
+            parts.append(f"USER: {user_text}\n")
+        if assistant_text:
+            parts.append(f"ASSISTANT: {assistant_text}\n")
+    # Add the new user message
+    parts.append(f"USER: {new_user_message}\nASSISTANT:")
+    prompt = "\n".join(parts)
+    return prompt
+
+# -------------- Gradio interface functions --------------
+def chat_submit(user_message, history):
+    """
+    Called when user submits a chat message.
+    history is a list of dicts: [{"user": "...", "assistant": "..."}]
+    Returns updated history and assistant reply.
+    """
+    if history is None:
+        history = []
+    # Build prompt
+    prompt = build_prompt_from_history(history, user_message)
+    try:
+        reply = hf_text_generate(HF_CHAT_MODEL, prompt, max_new_tokens=256, temperature=0.2)
+    except Exception as e:
+        reply = f"[Error calling model] {e}"
+    # Append to history
+    history.append({"user": user_message, "assistant": reply})
+    # For Gradio Chatbot component we return list of (user, assistant) tuples
+    chat_display = [(h["user"], h["assistant"]) for h in history]
+    return chat_display, history
+
+# Translator - uses the same instruction model to translate
+SUPPORTED_INDIAN_LANGS = [
+    ("Hindi", "hi"),
+    ("Telugu", "te"),
+    ("Tamil", "ta"),
+    ("Bengali", "bn"),
+    ("Kannada", "kn"),
+    ("Malayalam", "ml"),
+    ("Marathi", "mr"),
+    ("Gujarati", "gu"),
+    ("Punjabi", "pa"),
+    ("Urdu", "ur"),
+    ("English", "en")
+]
+
+def translate_text(text, tgt_iso):
+    if not text:
+        return ""
+    # Use instruction prompt to request translation
+    prompt = f"Translate the following text to {tgt_iso} (use the {tgt_iso} language). Keep meaning exact and do not add commentary.\n\nText:\n'''{text}'''"
+    try:
+        translation = hf_text_generate(HF_CHAT_MODEL, prompt, max_new_tokens=256, temperature=0.0)
+    except Exception as e:
+        translation = f"[Error during translation] {e}"
+    return translation.strip()
+
+# Image analysis: caption + OCR
+def analyze_image(img):
+    if img is None:
+        return {"caption": "", "ocr": ""}
+    # Ensure PIL image
+    if isinstance(img, str):
+        img = Image.open(img)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    # Caption
+    try:
+        caption = hf_image_caption(HF_IMAGE_MODEL, img, max_new_tokens=128)
+    except Exception as e:
+        caption = f"[Error generating caption] {e}"
+    # OCR using pytesseract
+    try:
+        ocr_text = pytesseract.image_to_string(img).strip()
+        if not ocr_text:
+            ocr_text = "(No text detected)"
+    except Exception as e:
+        ocr_text = f"[OCR error] {e}"
+    return {"caption": caption, "ocr": ocr_text}
+
+# -------------- Build Gradio App --------------
+with gr.Blocks(title="Multimodel Chatbot (Chat • Translate • Image Analysis)") as demo:
+    gr.Markdown("## Multimodel Chatbot\nThree tabs: Chatbot, Translator (Indian languages), Image analysis (caption + OCR).")
+    with gr.Tab("Chatbot"):
+        chatbox = gr.Chatbot(label="Conversation").style(height=400)
+        chat_state = gr.State([])  # history list of dicts
+        with gr.Row():
+            user_input = gr.Textbox(placeholder="Type your message here...", label="You", lines=2)
+            submit_btn = gr.Button("Send")
+        # Wire submit
+        submit_btn.click(fn=chat_submit, inputs=[user_input, chat_state], outputs=[chatbox, chat_state])
+        # Pressing Enter while focused on textbox should also submit
+        user_input.submit(fn=chat_submit, inputs=[user_input, chat_state], outputs=[chatbox, chat_state])
+
+    with gr.Tab("Translator"):
+        gr.Markdown("Translate text into many Indian languages. Powered by the same instruction model.")
+        text_in = gr.Textbox(lines=5, label="Input text")
+        lang_dropdown = gr.Dropdown([f"{name} ({code})" for name, code in SUPPORTED_INDIAN_LANGS],
+                                     value="Hindi (hi)",
+                                     label="Target language")
+        translate_btn = gr.Button("Translate")
+        translation_out = gr.Textbox(lines=5, label="Translation (output)")
+        def _translate(text, lang_label):
+            tgt_code = lang_label.split("(")[-1].strip(")")
+            return translate_text(text, tgt_code)
+        translate_btn.click(_translate, inputs=[text_in, lang_dropdown], outputs=[translation_out])
+        text_in.submit(_translate, inputs=[text_in, lang_dropdown], outputs=[translation_out])
+
+    with gr.Tab("Image analysis"):
+        gr.Markdown("Upload an image to get a caption (image captioning model) and OCR (pytesseract).")
+        img_in = gr.Image(type="pil", label="Upload image")
+        analyze_btn = gr.Button("Analyze image")
+        caption_out = gr.Textbox(lines=3, label="Caption (model)")
+        ocr_out = gr.Textbox(lines=6, label="OCR (detected text)")
+        def _analyze(img):
+            res = analyze_image(img)
+            return res["caption"], res["ocr"]
+        analyze_btn.click(_analyze, inputs=[img_in], outputs=[caption_out, ocr_out])
+        img_in.submit(_analyze, inputs=[img_in, img_question], outputs=[caption_out, ocr_out])
+
+    gr.Markdown("**Notes:**\n- HF token is required and used for API calls. Keep it private.\n- The app keeps conversation in memory only while the Colab session runs.\n- You can swap models by changing HF_CHAT_MODEL and HF_IMAGE_MODEL variables at top.")
+
+# Launch the app (in Colab, use share=True to get a public link if desired)
+demo.launch(share=False)
